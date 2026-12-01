@@ -1,24 +1,39 @@
+
 const express = require('express');
 const app = express();
 const sql = require('mssql');
 const dbConfig = require('./dbConfig');
+const Joi = require('joi');
+
+const copySchema = Joi.object({
+  isbn: Joi.string().length(10).required(),
+  copyNo: Joi.number().integer().min(1).required()
+});
 
 app.use(express.json());
 
 // GET all authors
-app.get('/authors', async (req, res) => {
+app.get('/books', async (req, res) => {
+  const { title } = req.query;
   let connection;
   try {
     connection = await sql.connect(dbConfig);
-    const result = await connection.request().query('SELECT AuthorID, Name FROM Author');
+    const request = connection.request();
+    let query = 'SELECT ISBN, Title, YearPublish, PublisherID, BookCat FROM Book';
+    if (title) {
+      query += " WHERE Title LIKE '%' + @title + '%'";
+      request.input('title', sql.VarChar(200), title);
+    }
+    const result = await request.query(query);
     res.status(200).json(result.recordset);
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: 'Database error' });
+    res.status(500).json({ error: 'Server error' });
   } finally {
     if (connection) await connection.close();
   }
 });
+
 
 // GET one author
 app.get('/authors/:id', async (req, res) => {
@@ -223,7 +238,6 @@ app.get('/books/:isbn/copies/:copyNo', async (req, res) => {
   }
 });
 
-
 // PUT: change one copy's rental rate
 app.put('/books/:isbn/copies/:copyNo', async (req, res) => {
   let connection;
@@ -272,43 +286,173 @@ app.delete('/books/:isbn/copies/:copyNo', async (req, res) => {
   }
 });
 
+// Check whether a copy is available
+async function checkAvailable(isbn, copyNo) {
+  let connection;
+  try {
+    connection = await sql.connect(dbConfig);
+    const result = await connection.request()
+      .input('isbn', sql.Char(10), isbn)
+      .input('copyNo', sql.TinyInt, copyNo)
+      .query('SELECT Status FROM BookCopy WHERE ISBN = @isbn AND CopyNo = @copyNo');
+
+    if (result.recordset.length === 0) return null;
+    return result.recordset[0].Status === 'D';
+  } finally {
+    if (connection) await connection.close();
+  }
+}
+
+// Mark a copy as rented
+async function markRented(isbn, copyNo) {
+  let connection;
+  try {
+    connection = await sql.connect(dbConfig);
+    await connection.request()
+      .input('isbn', sql.Char(10), isbn)
+      .input('copyNo', sql.TinyInt, copyNo)
+      .query("UPDATE BookCopy SET Status = 'M' WHERE ISBN = @isbn AND CopyNo = @copyNo");
+  } finally {
+    if (connection) await connection.close();
+  }
+}
+
+// Mark a copy as returned
+async function markReturned(isbn, copyNo) {
+  let connection;
+  try {
+    connection = await sql.connect(dbConfig);
+    await connection.request()
+      .input('isbn', sql.Char(10), isbn)
+      .input('copyNo', sql.TinyInt, copyNo)
+      .query("UPDATE BookCopy SET Status = 'D' WHERE ISBN = @isbn AND CopyNo = @copyNo");
+  } finally {
+    if (connection) await connection.close();
+  }
+}
+
+
+// PUT: rent one copy
+app.put('/books/:isbn/copies/:copyNo/rent', async (req, res) => {
+
+
+  const { error, value } = copySchema.validate(req.params);
+
+  if (error) {
+    return res.status(400).json({
+      error: error.details[0].message
+    });
+  }
+
+  const isbn = value.isbn;
+  const copyNo = value.copyNo;
+
+  try {
+    const available = await checkAvailable(isbn, copyNo);
+
+    if (available === null) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+
+    if (available === false) {
+      return res.status(409).json({ error: 'Copy is already rented' });
+    }
+
+    await markRented(isbn, copyNo);
+
+    res.status(200).json({
+      ISBN: isbn,
+      copyNo: copyNo,
+      Status: 'M'
+    });
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+
+// PUT: return one copy
+app.put('/books/:isbn/copies/:copyNo/return', async (req, res) => {
+
+
+  
+  const { error, value } = copySchema.validate(req.params);
+
+  if (error) {
+    return res.status(400).json({
+      error: error.details[0].message
+    });
+  }
+
+  const isbn = value.isbn;
+  const copyNo = value.copyNo;
+
+  try {
+    const available = await checkAvailable(isbn, copyNo);
+
+    if (available === null) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+
+    if (available === true) {
+      return res.status(409).json({ error: 'Copy is not rented' });
+    }
+
+    await markReturned(isbn, copyNo);
+
+    res.status(200).json({
+      ISBN: isbn,
+      copyNo: copyNo,
+      Status: 'D'
+    });
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
 
 
 app.get('/', (req, res) => {
-    res.send("Welcome to the book category api!");
+  res.send("Welcome to the book category api!");
 });
 
 app.get('/categories', (req, res) => {
-    res.json([
-        { id: 1, name: 'Fiction' },
-        { id: 2, name: 'Non-Fiction' },
-        { id: 3, name: 'Biography' }
-    ]);
+  res.json([
+    { id: 1, name: 'Fiction' },
+    { id: 2, name: 'Non-Fiction' },
+    { id: 3, name: 'Biography' }
+  ]);
 });
 
 app.get('/about', (req, res) => {
-    res.send('Hello! My name is Caden. I am a student learning back end development.');
+  res.send('Hello! My name is Caden. I am a student learning back end development.');
 });
 
-app.get('/db-test', async (req, res) => {
-try {
-const pool = await sql.connect({
-server: 'localhost',
-port: 1433,
-database: 'NPBookstore',
-user: 'bed',
-password: 'u2r092AEjQ0012',
-options: { trustServerCertificate: true },
-});
-const result = await pool.request()
-.query('SELECT COUNT(*) AS Total FROM Author');
-await pool.close();
-res.json({ connected: true, authors: result.recordset[0].Total });
-} catch (err) {
-res.status(500).json({ connected: false, error: err.message });
-}
+app.get('/dbConfig', async (req, res) => {
+  try {
+    const pool = await sql.connect({
+      server: 'localhost',
+      port: 1433,
+      database: 'NPBookstore',
+      user: 'bed',
+      password: 'u2r092AEjQ0012',
+      options: { trustServerCertificate: true },
+    });
+
+    const result = await pool.request()
+      .query('SELECT COUNT(*) AS Total FROM Author');
+
+    await pool.close();
+    res.json({ connected: true, authors: result.recordset[0].Total });
+
+  } catch (err) {
+    res.status(500).json({ connected: false, error: err.message });
+  }
 });
 
 app.listen(3000, () => {
-    console.log("Server is running on port 3000");
+  console.log("Server is running on port 3000");
 });
